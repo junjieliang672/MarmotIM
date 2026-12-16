@@ -120,6 +120,10 @@ struct Candidate: Identifiable {
     /// (would not be #1 without recent user selection)
     var isBoosted: Bool
 
+    /// The buffer as typed (`abc123`), offered when it holds digits. Not a
+    /// dictionary entry: selecting it teaches the ranking nothing.
+    var isTypedText = false
+
     var id: UInt32 { entryId }
 
     /// Get base frequency for the current code type

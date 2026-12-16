@@ -331,6 +331,19 @@ class InputController: IMKInputController {
             break
         }
 
+        // A number pad digit while composing goes into the buffer, never picks a
+        // candidate: `di` 3 offers 第3, `iphone` 16 iPhone 16, `abc` 123 abc123
+        // (see DigitInput). The digit row still picks. Filter modes keep
+        // picking with either.
+        if DigitInput.isKeypadDigit(keyCode: keyCode), let char = characters.first, char.isNumber,
+           !inputBuffer.isEmpty, filterMode == .none {
+            inputBuffer.append(char)
+            updateMarkedText(client: sender)
+            searchCandidates()
+            showCandidateWindow(client: sender)
+            return true
+        }
+
         // Handle number keys for candidate selection (1-9)
         // Works in both normal mode (inputBuffer not empty) and filter mode
         if let char = characters.first, char.isNumber, (!inputBuffer.isEmpty || filterMode != .none) {
@@ -1155,16 +1168,37 @@ class InputController: IMKInputController {
             return
         }
 
-        // The buffer goes in as typed: an uppercase letter means the user is
+        let whole = rankedCandidates(for: inputBuffer, engine: engine)
+
+        // Digits in the buffer (put there by the number pad, or after a
+        // capital): beside what the whole buffer matches, the letters' own
+        // candidates with the digits after them, and the buffer as typed.
+        if inputBuffer.contains(where: DigitInput.isDigit) {
+            let stem = DigitInput.split(inputBuffer).map { split in
+                (candidates: rankedCandidates(for: split.letters, engine: engine), digits: split.digits)
+            }
+            allCandidates = DigitInput.candidates(whole: whole, stem: stem, typed: inputBuffer,
+                                                  pageSize: pageSize)
+        } else {
+            allCandidates = whole
+        }
+
+        // Reset to first page
+        currentPage = 0
+        updateCurrentPageCandidates()
+    }
+
+    /// The dictionary's candidates for a code, ranked and ordered as shown.
+    private func rankedCandidates(for code: String, engine: DictionaryEngine) -> [Candidate] {
+        // The code goes in as typed: an uppercase letter means the user is
         // typing English, and the search then returns English only.
-        let searchCode = inputBuffer
-        let matches = engine.search(code: searchCode, limit: 100,
+        let matches = engine.search(code: code, limit: 100,
                                     englishCompletion: AppDelegate.config.englishCompletion)
 
         // Rank candidates using Frecency (new API with engine for user learning data)
         let ranked = CandidateRanker.rank(
             matches: matches,
-            inputCode: searchCode,
+            inputCode: code,
             engine: engine
         )
 
@@ -1179,15 +1213,11 @@ class InputController: IMKInputController {
         // Beside wubi or pinyin candidates, English ones take only the
         // last slot of each page, except an exact match on an English-first
         // word, which takes the first.
-        allCandidates = CandidateRanker.placeEnglishAtPageEnds(
+        return CandidateRanker.placeEnglishAtPageEnds(
             candidates: ordered,
             pageSize: pageSize,
             first: engine.getEnglishFirstWords()
         )
-
-        // Reset to first page
-        currentPage = 0
-        updateCurrentPageCandidates()
     }
 
     // MARK: - Candidate Selection
@@ -1218,7 +1248,7 @@ class InputController: IMKInputController {
 
         // Add space after English candidate if setting is enabled
         let outputText: String
-        if candidate.codeType == .english && AppDelegate.config.addSpaceAfterEnglish {
+        if candidate.codeType == .english && !candidate.isTypedText && AppDelegate.config.addSpaceAfterEnglish {
             outputText = candidate.text + " "
         } else {
             outputText = candidate.text
@@ -1235,7 +1265,9 @@ class InputController: IMKInputController {
 
         // Update user data (learning) - uses new DictionaryEngine API
         // CRITICAL: Use explicit guard to detect when engine is nil (bug detection)
-        if let engine = AppDelegate.shared?.dictionaryEngine {
+        if candidate.isTypedText {
+            // The buffer as typed is no dictionary entry: nothing to learn
+        } else if let engine = AppDelegate.shared?.dictionaryEngine {
             engine.recordSelection(
                 entryId: candidate.entryId,
                 baseFrequency: candidate.baseFrequency
@@ -1890,6 +1922,76 @@ enum PunctuationRules {
     /// user has to switch to English for every number, amount and time.
     static func keepsASCII(_ char: Character, followsDigit: Bool, enabled: Bool) -> Bool {
         enabled && followsDigit && numberPunctuation.contains(char)
+    }
+}
+
+// MARK: - 小键盘数字
+
+/// Digits in the buffer. A number pad digit while composing goes into the
+/// buffer instead of picking a candidate, since the same keys can mean either
+/// and only the candidates can offer both readings:
+///
+/// - `iphone` 16: the dictionary's match on the whole buffer, iPhone 16;
+/// - `di` 3: 第3, the letters' own candidates with the digits after them, in
+///   the order `di` alone shows them;
+/// - `abc` 123: abc123, the buffer as typed, last.
+///
+/// Free of the input controller so it can be tested.
+enum DigitInput {
+
+    /// Number pad 0–9 (kVK_ANSI_Keypad0…9). The digit row sends 18–29, and
+    /// `.numericPad` is no test of its own: the arrow keys carry it too.
+    static let keypadDigitKeyCodes: Set<UInt16> = [82, 83, 84, 85, 86, 87, 88, 89, 91, 92]
+
+    static func isKeypadDigit(keyCode: UInt16) -> Bool {
+        keypadDigitKeyCodes.contains(keyCode)
+    }
+
+    static func isDigit(_ char: Character) -> Bool {
+        char.isASCII && char.isNumber
+    }
+
+    /// The buffer as letters and the digits ending it: `di3` is `di` and `3`.
+    /// Nil without trailing digits, or with nothing before them.
+    static func split(_ buffer: String) -> (letters: String, digits: String)? {
+        let digits = String(buffer.reversed().prefix(while: isDigit).reversed())
+        guard !digits.isEmpty, digits.count < buffer.count else { return nil }
+        return (String(buffer.dropLast(digits.count)), digits)
+    }
+
+    /// The candidates for a buffer holding digits: what the whole buffer
+    /// matches, then the letters' candidates followed by the trailing digits,
+    /// and the buffer as typed in the first page's last slot, so it is never
+    /// pages away. A text already listed is not listed again.
+    ///
+    /// Of the letters' English candidates only exact ones stay: `iphone` 16
+    /// gives iphone16, not iphones16 from the completion of `iphone`.
+    static func candidates(whole: [Candidate],
+                           stem: (candidates: [Candidate], digits: String)?,
+                           typed: String,
+                           pageSize: Int) -> [Candidate] {
+        var result = whole
+        var seen = Set(whole.map(\.text))
+        if let stem = stem {
+            for candidate in stem.candidates where candidate.codeType != .english || candidate.isFullMatch {
+                let text = candidate.text + stem.digits
+                guard seen.insert(text).inserted else { continue }
+                result.append(Candidate(entryId: candidate.entryId, text: text, code: candidate.code,
+                                        codeType: candidate.codeType, isFullMatch: candidate.isFullMatch,
+                                        wubiBaseFrequency: candidate.wubiBaseFrequency,
+                                        pinyinBaseFrequency: candidate.pinyinBaseFrequency,
+                                        score: candidate.score, isJianma: candidate.isJianma,
+                                        isBoosted: candidate.isBoosted))
+            }
+        }
+        if seen.insert(typed).inserted {
+            var typedCandidate = Candidate(entryId: 0, text: typed, code: typed, codeType: .english,
+                                           isFullMatch: true, wubiBaseFrequency: 0, pinyinBaseFrequency: 0,
+                                           score: 0)
+            typedCandidate.isTypedText = true
+            result.insert(typedCandidate, at: min(max(pageSize - 1, 0), result.count))
+        }
+        return result
     }
 }
 
